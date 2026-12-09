@@ -81,6 +81,42 @@ class NativeCrashSessionTest {
     }
 
     @Test
+    fun `late shutdown preserves the replacement SDK session and its next rotation`() {
+        val old = sdk()
+        val replacement = sdk()
+        val a = Sessions("A")
+        val b = Sessions("B")
+        old.install(context, a.rum)
+        drain()
+        replacement.install(context, b.rum)
+        drain()
+
+        old.uninstall(context, a.rum)
+        assertThat(a.observer).isNull()
+        assertThat(markers.last()).isEqualTo("B")
+        requireNotNull(b.observer).onSessionStarted(session("B-next"), session("B"))
+        assertThat(markers.last()).isEqualTo("B-next")
+        drain()
+        assertThat(storage.currentStore.readContext()?.sessionId).isEqualTo("B-next")
+    }
+
+    @Test
+    fun `a replaced SDK cannot publish another crash session before it shuts down`() {
+        val old = sdk()
+        val a = Sessions("A")
+        old.install(context, a.rum)
+        drain()
+        val retained = requireNotNull(a.observer)
+        sdk().install(context, Sessions("B").rum)
+        drain()
+
+        retained.onSessionStarted(session("A-late"), session("A"))
+        drain()
+        assertThat(markers.last()).isEqualTo("B")
+        assertThat(storage.currentStore.readContext()?.sessionId).isEqualTo("B")
+    }
+
+    @Test
     fun `the next install waits for an old context write already in progress`() {
         val disk = storage.currentStore
         val writing = CountDownLatch(1)

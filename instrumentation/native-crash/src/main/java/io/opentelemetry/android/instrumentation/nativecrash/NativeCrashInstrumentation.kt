@@ -51,7 +51,6 @@ import java.util.concurrent.Executor
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicReference
 
 /** Entry point for replaying native crashes captured by a previous app process. */
 @AutoService(AndroidInstrumentation::class)
@@ -63,7 +62,8 @@ class NativeCrashInstrumentation internal constructor(
     private val signalHandlerInstaller: NativeSignalHandlerInstaller = processSignalHandler,
     private val replayExecutor: Executor = newSerialExecutor(),
 ) : AndroidInstrumentation {
-    private val installedObserver = AtomicReference<NativeCrashSessionObserver?>()
+    private val installationLock = Any()
+    private var installedObserver: NativeCrashSessionObserver? = null
 
     override val name: String = "native-crash"
 
@@ -72,14 +72,20 @@ class NativeCrashInstrumentation internal constructor(
         openTelemetryRum: OpenTelemetryRum,
     ) {
         val applicationContext = context.applicationContext
-        val observer = NativeCrashSessionObserver(executor = executor)
-        installedObserver.getAndSet(observer)?.stop()
+        val (observer, previous) =
+            synchronized(installationLock) {
+                val next = NativeCrashSessionObserver(executor = executor, ownership = processCaptureOwnership)
+                val old = installedObserver
+                installedObserver = next
+                next to old
+            }
+        previous?.stop()
         if (signalHandlerInstaller.isInstalled) {
             // The native handler survives SDK shutdown. Give it the new view of the session before returning.
             observer.resumeCapture(signalHandlerInstaller, openTelemetryRum.sessionProvider)
         }
         executor.execute {
-            if (!observer.active) return@execute
+            if (!observer.ownsCapture) return@execute
             val storage =
                 try {
                     storageFactory(applicationContext)
@@ -100,7 +106,8 @@ class NativeCrashInstrumentation internal constructor(
         context: Context,
         openTelemetryRum: OpenTelemetryRum,
     ) {
-        installedObserver.getAndSet(null)?.stop()
+        val observer = synchronized(installationLock) { installedObserver.also { installedObserver = null } }
+        observer?.stop()
     }
 
     private fun installCapture(
@@ -111,7 +118,7 @@ class NativeCrashInstrumentation internal constructor(
     ) {
         val sessionProvider = openTelemetryRum.sessionProvider
         val crashContext = applicationContext.currentCrashContext { observer.readSession(sessionProvider) }
-        if (!observer.active) return
+        if (!observer.ownsCapture) return
         if (!store.writeContext(crashContext)) {
             Log.w(
                 RumConstants.OTEL_RUM_LOG_TAG,
@@ -125,7 +132,7 @@ class NativeCrashInstrumentation internal constructor(
 
         // Subscribe before the second read so a rotation during initial persistence is not lost.
         observer.readSession(sessionProvider)
-        if (!observer.installHandler(signalHandlerInstaller) && observer.active) {
+        if (!observer.installHandler(signalHandlerInstaller) && observer.ownsCapture) {
             Log.w(RumConstants.OTEL_RUM_LOG_TAG, "Failed to install native crash signal handler")
         }
     }
@@ -134,6 +141,7 @@ class NativeCrashInstrumentation internal constructor(
         // An old write already in progress must finish before the next install writes its context.
         val captureExecutor = newSerialExecutor()
         val processSignalHandler = JniNativeSignalHandlerInstaller()
+        val processCaptureOwnership = NativeCrashCaptureOwnership()
 
         // Drain the queue in order, then let the worker exit rather than keeping an idle thread.
         fun newSerialExecutor(): Executor = ThreadPoolExecutor(0, 1, 0L, TimeUnit.MILLISECONDS, LinkedBlockingQueue())
@@ -213,15 +221,46 @@ internal fun prepareCrashRecordDirectory(crashRecordPath: File): Boolean {
     }.getOrDefault(false)
 }
 
+// All SDK instances in the process use the same native handler. Serialize handoff with its JNI writes.
+internal class NativeCrashCaptureOwnership {
+    @Volatile private var owner: Any? = null
+
+    @Synchronized
+    fun claim(token: Any) {
+        owner = token
+    }
+
+    fun isCurrent(token: Any): Boolean = owner === token
+
+    @Synchronized
+    fun <T> withOwner(
+        token: Any,
+        update: () -> T,
+    ): T? = if (owner === token) update() else null
+
+    @Synchronized
+    fun release(
+        token: Any,
+        clear: () -> Unit,
+    ) {
+        if (owner !== token) return
+        owner = null
+        clear()
+    }
+}
+
 internal class NativeCrashSessionObserver(
     private var store: NativeCrashStore? = null,
     private var crashContext: NativeCrashContext? = null,
     private val executor: Executor,
+    private val ownership: NativeCrashCaptureOwnership = NativeCrashCaptureOwnership(),
 ) : SessionObserver {
+    private val ownershipToken = Any().also(ownership::claim)
     private var handler: NativeSignalHandlerInstaller? = null
 
     @Volatile var active = true
         private set
+    val ownsCapture: Boolean get() = active && ownership.isCurrent(ownershipToken)
     private var latestSession: String? = null
     private var callbackVersion = 0L
     private var subscriptionStarted = false
@@ -232,8 +271,11 @@ internal class NativeCrashSessionObserver(
         provider: SessionProvider,
     ) {
         synchronized(this) {
-            if (!active) return
-            handler = installer
+            if (!ownsCapture) return
+            ownership.withOwner(ownershipToken) {
+                handler = installer
+                installer.updateSession("")
+            } ?: return
         }
         subscribe(provider)
         readSession(provider)
@@ -242,7 +284,7 @@ internal class NativeCrashSessionObserver(
     fun subscribe(provider: SessionProvider) {
         if (provider !is SessionPublisher) return
         synchronized(this) {
-            if (!active || subscriptionStarted) return
+            if (!ownsCapture || subscriptionStarted) return
             subscriptionStarted = true
         }
         try {
@@ -251,7 +293,7 @@ internal class NativeCrashSessionObserver(
             Log.w(RumConstants.OTEL_RUM_LOG_TAG, "Failed to subscribe to native crash session changes", error)
         }
         synchronized(this) {
-            if (active) {
+            if (ownsCapture) {
                 publisher = provider
                 return
             }
@@ -264,7 +306,7 @@ internal class NativeCrashSessionObserver(
         val registered =
             synchronized(this) {
                 active = false
-                handler?.updateSession("")
+                ownership.release(ownershipToken) { handler?.updateSession("") }
                 handler = null
                 store = null
                 crashContext = null
@@ -287,13 +329,13 @@ internal class NativeCrashSessionObserver(
     fun readSession(provider: SessionProvider): String? {
         val before =
             synchronized(this) {
-                if (!active) return null
+                if (!ownsCapture) return null
                 callbackVersion
             }
         // SessionManager updates the ID before notifying. A callback during the lookup can still be newer.
         val id = provider.readCrashSession()
         return synchronized(this) {
-            if (!active || before != callbackVersion) return@synchronized latestSession
+            if (!ownsCapture || before != callbackVersion) return@synchronized latestSession
             if (!id.isNullOrBlank() && id != latestSession) publishSession(id)
             latestSession
         }
@@ -304,7 +346,7 @@ internal class NativeCrashSessionObserver(
         store: NativeCrashStore,
         context: NativeCrashContext,
     ) {
-        if (!active) return
+        if (!ownsCapture) return
         this.store = store
         crashContext = context
         val known = latestSession ?: return
@@ -315,9 +357,9 @@ internal class NativeCrashSessionObserver(
         val target = synchronized(this) { store } ?: return false
         if (!installer.prepare(target.crashRecordPath)) return false
         synchronized(this) {
-            if (!active) return false
+            if (!ownsCapture) return false
             val id = latestSession ?: crashContext?.sessionId
-            val installed = installer.install(target, id)
+            val installed = ownership.withOwner(ownershipToken) { installer.install(target, id) } ?: return false
             if (installed) handler = installer
             return installed
         }
@@ -328,14 +370,14 @@ internal class NativeCrashSessionObserver(
         newSession: Session,
         previousSession: Session,
     ) {
-        if (!active) return
+        if (!ownsCapture) return
         callbackVersion++
         publishSession(newSession.id)
     }
 
     private fun publishSession(id: String) {
         latestSession = id
-        handler?.updateSession(id)
+        ownership.withOwner(ownershipToken) { handler?.updateSession(id) }
         queueWrite(id)
     }
 
@@ -343,7 +385,7 @@ internal class NativeCrashSessionObserver(
         val store = store ?: return
         val context = crashContext ?: return
         executor.execute {
-            if (active) store.writeContext(context.copy(sessionId = id))
+            if (ownsCapture) store.writeContext(context.copy(sessionId = id))
         }
     }
 
