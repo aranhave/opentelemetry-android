@@ -101,6 +101,28 @@ class NativeCrashSessionTest {
     }
 
     @Test
+    fun `shutting down while the replacement attaches clears the old native session`() {
+        val old = sdk()
+        val replacement = sdk()
+        val a = Sessions("A")
+        val b = Sessions("B")
+        old.install(context, a.rum)
+        drain()
+        assertThat(markers.last()).isEqualTo("A")
+        every { handler.isInstalled } answers {
+            replacement.uninstall(context, b.rum)
+            true
+        }
+        replacement.install(context, b.rum)
+        old.uninstall(context, a.rum)
+        drain()
+
+        assertThat(b.observer).isNull()
+        assertThat(a.observer).isNull()
+        assertThat(markers.last()).isEmpty()
+    }
+
+    @Test
     fun `an old SDK cannot uninstall capture through a shared instrumentation instance`() {
         val instrumentation = sdk()
         val a = Sessions("A")

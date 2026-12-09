@@ -79,7 +79,12 @@ class NativeCrashInstrumentation internal constructor(
         val applicationContext = context.applicationContext
         val (observer, previous) =
             synchronized(installationLock) {
-                val next = NativeCrashSessionObserver(executor = executor, ownership = processCaptureOwnership)
+                val next =
+                    NativeCrashSessionObserver(
+                        executor = executor,
+                        ownership = processCaptureOwnership,
+                        captureInstaller = signalHandlerInstaller,
+                    )
                 val old = installation?.observer
                 installation = Installation(openTelemetryRum, next)
                 next to old
@@ -197,7 +202,7 @@ internal class JniNativeSignalHandlerInstaller(
         sessionId: String?,
     ): Boolean =
         runCatching {
-            val seed = propertyOrNull(sessionId) ?: unknownSessionProperty
+            val seed = propertyOrNull(sessionId) ?: unknownSessionMarkerProperty
             configureCapture(store.crashRecordPath.absolutePath, store.crashSnapshotPath.absolutePath, seed).also {
                 if (it) isInstalled = true
             }
@@ -219,7 +224,6 @@ internal class JniNativeSignalHandlerInstaller(
 
     private companion object {
         const val NATIVE_LIBRARY_NAME = "otel_android_native_crash"
-        val unknownSessionProperty = "session.id=\n".toByteArray(Charsets.US_ASCII)
     }
 }
 
@@ -265,6 +269,7 @@ internal class NativeCrashSessionObserver(
     private var crashContext: NativeCrashContext? = null,
     private val executor: Executor,
     private val ownership: NativeCrashCaptureOwnership = NativeCrashCaptureOwnership(),
+    private val captureInstaller: NativeSignalHandlerInstaller? = null,
 ) : SessionObserver {
     private val ownershipToken = Any().also(ownership::claim)
     private var handler: NativeSignalHandlerInstaller? = null
@@ -317,7 +322,9 @@ internal class NativeCrashSessionObserver(
         val registered =
             synchronized(this) {
                 active = false
-                ownership.release(ownershipToken) { handler?.updateSession("") }
+                // A replacement can shut down before it attaches to the already installed handler.
+                val installedHandler = handler ?: captureInstaller?.takeIf { it.isInstalled }
+                ownership.release(ownershipToken) { installedHandler?.updateSession("") }
                 handler = null
                 store = null
                 crashContext = null
