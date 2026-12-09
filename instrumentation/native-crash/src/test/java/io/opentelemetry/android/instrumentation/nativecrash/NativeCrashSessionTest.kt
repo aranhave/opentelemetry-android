@@ -101,6 +101,25 @@ class NativeCrashSessionTest {
     }
 
     @Test
+    fun `an old SDK cannot uninstall capture through a shared instrumentation instance`() {
+        val instrumentation = sdk()
+        val a = Sessions("A")
+        val b = Sessions("B")
+        instrumentation.install(context, a.rum)
+        drain()
+        instrumentation.install(context, b.rum)
+        drain()
+
+        instrumentation.uninstall(context, a.rum)
+        assertThat(markers.last()).isEqualTo("B")
+        assertThat(b.observer).isNotNull()
+
+        instrumentation.uninstall(context, b.rum)
+        assertThat(markers.last()).isEmpty()
+        assertThat(b.observer).isNull()
+    }
+
+    @Test
     fun `a replaced SDK cannot publish another crash session before it shuts down`() {
         val old = sdk()
         val a = Sessions("A")

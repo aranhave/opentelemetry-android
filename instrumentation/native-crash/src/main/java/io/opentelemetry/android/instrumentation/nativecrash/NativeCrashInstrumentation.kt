@@ -63,7 +63,12 @@ class NativeCrashInstrumentation internal constructor(
     private val replayExecutor: Executor = newSerialExecutor(),
 ) : AndroidInstrumentation {
     private val installationLock = Any()
-    private var installedObserver: NativeCrashSessionObserver? = null
+    private var installation: Installation? = null
+
+    private class Installation(
+        val rum: OpenTelemetryRum,
+        val observer: NativeCrashSessionObserver,
+    )
 
     override val name: String = "native-crash"
 
@@ -75,8 +80,8 @@ class NativeCrashInstrumentation internal constructor(
         val (observer, previous) =
             synchronized(installationLock) {
                 val next = NativeCrashSessionObserver(executor = executor, ownership = processCaptureOwnership)
-                val old = installedObserver
-                installedObserver = next
+                val old = installation?.observer
+                installation = Installation(openTelemetryRum, next)
                 next to old
             }
         previous?.stop()
@@ -106,8 +111,14 @@ class NativeCrashInstrumentation internal constructor(
         context: Context,
         openTelemetryRum: OpenTelemetryRum,
     ) {
-        val observer = synchronized(installationLock) { installedObserver.also { installedObserver = null } }
-        observer?.stop()
+        val observer =
+            synchronized(installationLock) {
+                val current = installation ?: return
+                if (current.rum !== openTelemetryRum) return
+                installation = null
+                current.observer
+            }
+        observer.stop()
     }
 
     private fun installCapture(
